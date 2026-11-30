@@ -20,6 +20,7 @@ This document is the single source of truth for contributing. Please read it in 
 - [Commit Convention](#commit-convention)
 - [Code Standards](#code-standards)
 - [Pull Request Process](#pull-request-process)
+- [GitHub Actions Security](#github-actions-security)
 - [Running Checks Locally](#running-checks-locally)
 - [Getting Help](#getting-help)
 
@@ -70,7 +71,7 @@ Before cloning, confirm you have the required tools installed:
 
 | Tool           | Required version | Check               |
 | -------------- | ---------------- | ------------------- |
-| Node.js        | `>=20`           | `node --version`    |
+| Node.js        | `22.x`           | `node --version`    |
 | pnpm           | `9.x`            | `pnpm --version`    |
 | Rust toolchain | stable (latest)  | `rustc --version`   |
 | Stellar CLI    | latest           | `stellar --version` |
@@ -82,6 +83,25 @@ To install pnpm at the correct version:
 ```bash
 npm install -g pnpm@9
 ```
+
+### Toolchain Version Pinning
+
+Meridian pins its supported Node.js and pnpm versions to ensure consistent local development and CI environments:
+
+- **Node.js**: The supported Node.js major version is pinned in `.node-version` and `.nvmrc` (`22`). CI workflows (`.github/workflows/ci.yml` and `.github/workflows/verify-contract-addresses.yml`) read `.node-version` via `actions/setup-node`'s `node-version-file` input.
+- **pnpm**: The package manager is declared in `package.json` under `"packageManager"` (`pnpm@9.0.0`) and enforced in `"engines"`.
+- **Preinstall Enforcement**: A preinstall check (`scripts/check-version.js`) runs before `pnpm install` to verify that the active Node.js and package manager versions match the repository pins. If an unsupported version is detected, it fails with a clear error message.
+
+#### Updating the Version Pins
+
+When upgrading the repository toolchain (e.g. migrating to a newer Node.js LTS or pnpm major version):
+
+1. **Update `.node-version` and `.nvmrc`**: Update the major version number (e.g., `22`) in both `.node-version` and `.nvmrc`.
+2. **Update `package.json`**:
+   - Update `"packageManager"` with the new target version (e.g., `"pnpm@10.0.0"`).
+   - Update the `"engines"` field (`"node"` and `"pnpm"`) to reflect the supported ranges.
+3. **Update Documentation**: Update the versions listed in the Prerequisites table in this file.
+4. **Verify**: Run `pnpm install`, `pnpm lint`, and `pnpm typecheck` to confirm the new versions pass all checks.
 
 ---
 
@@ -290,6 +310,15 @@ Commits that do not match the `^(feat|fix|docs|chore|refactor|test|style|ci|perf
 
 ## Code Standards
 
+### Architecture Decision Records
+
+When a change alters an accepted architectural decision, update the relevant
+ADR or add a new one in [`apps/docs/architecture/adr/`](apps/docs/architecture/adr/).
+Use the [ADR template](apps/docs/architecture/adr/template.md), update the
+[index](apps/docs/architecture/adr/index.md), and link the record from the
+affected architecture documentation. Routine changes that do not alter an
+architectural decision do not need an ADR.
+
 ### TypeScript (`apps/web`, `apps/api-local`, `packages/*`)
 
 - **Formatting:** Run `pnpm format` before committing. Prettier with default settings.
@@ -313,6 +342,7 @@ Commits that do not match the `^(feat|fix|docs|chore|refactor|test|style|ci|perf
   - `PascalCase` for types and traits
   - `UPPER_SNAKE_CASE` for constants
 - **Error handling:** Use `Result<T, E>` everywhere. No `.unwrap()` in contract code except on values that are provably infallible; explain why in an inline comment.
+- **Adding a `ContractError` variant:** When adding a new variant to `ContractError` in any contract crate (`vault`, `blend-adapter`, `defindex-adapter`, or `musdc-token`), assign the next unused `u32` discriminant (never reuse or renumber existing codes), add a `///` doc comment explaining when it is raised, and document the variant with its cause and recommended client/operator response in `apps/docs/architecture/contract-errors.md`. Run `pnpm --filter @meridian/docs test` (included in `pnpm test`) to verify every variant is cataloged.
 - **Documentation:** All public functions must have doc comments (`///`). Include a one-line summary and a note on any panics or preconditions.
 - **Security:** Validate all inputs. Assume callers are adversarial. Never read from storage without checking the key exists first.
 
@@ -385,6 +415,27 @@ All GitHub Actions workflows under `.github/workflows/` define explicit concurre
 
 ---
 
+## GitHub Actions Security
+
+Every action reference in `.github/workflows/` must use a full 40-character commit SHA, followed by a comment containing the upstream release tag or ref. Version tags alone are mutable and are not accepted.
+
+### Updating an action pin
+
+1. Identify the intended release from the action's official Releases page.
+2. Resolve the release tag to its commit SHA. If the tag points to an annotated tag object, dereference it to the underlying commit.
+3. Replace the `uses:` reference with the full commit SHA and retain the human-readable release comment, for example:
+
+   ```yaml
+   - uses: actions/checkout@<40-character-commit-sha> # v7.0.1
+   ```
+
+4. Review the action's release notes and confirm any changed inputs or permissions. Some actions use the ref name as an implicit input; when pinning those, pass the selected toolchain or tool explicitly (for example, `toolchain: stable` or `tool: cargo-llvm-cov`).
+5. Run the workflow lint checks locally where possible and open a pull request with the pin and version comment changed together.
+
+Dependabot is configured for the `github-actions` ecosystem in `.github/dependabot.yml` and checks for updates weekly. Keep that update enabled: Dependabot should update both the SHA and its version comment in the same change. Review its proposed release notes and permission changes before merging; do not replace a SHA with a floating tag to resolve a dependency alert.
+
+The `GitHub Actions Security` workflow runs `actionlint` and `zizmor` on pull requests and pushes to `main`. Fix new findings rather than suppressing them; any narrowly scoped suppression must include a clear reason next to the affected workflow configuration.
+
 ## Running Checks Locally
 
 Run all checks before pushing. CI will catch failures, but fixing them locally is faster.
@@ -399,6 +450,8 @@ pnpm typecheck     # tsc --noEmit across all packages
 pnpm test          # Vitest across all packages
 pnpm coverage      # Vitest with coverage thresholds across all packages
 pnpm format        # Prettier (auto-fix)
+pnpm lint:md       # markdownlint (config: .markdownlint.json)
+pnpm check:links   # Internal links and heading anchors in all Markdown (needs lychee)
 
 # Run tests for a single package
 pnpm --filter @meridian/stellar-sdk-helpers test
@@ -411,6 +464,21 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test --all
 ```
+
+### Adding a new API error code
+
+When introducing a new error code or status mapping in `packages/api-core`:
+
+1. Define the error code string and handler response shape in `packages/api-core`.
+2. Add the code, status, trigger condition, retry guidance, and recommended client action to the catalog in [`apps/docs/architecture/api-errors.md`](apps/docs/architecture/api-errors.md).
+3. If introducing a new user-fixable Soroban contract error mapping, add it to `USER_FIXABLE_CONTRACT_ERRORS` in `packages/api-core/src/tx.ts` and document it in the Contract Simulation Errors table.
+4. Run `pnpm --filter @meridian/docs test` to verify the catalog is complete.
+
+### Docs checks
+
+The **Docs Lint & Links** CI job runs when a pull request (or a push to `main`) touches Markdown, `apps/docs`, or the checker configs. It runs `pnpm lint:md` and `pnpm check:links`, which are strict: a broken relative link, root-relative VitePress link, or heading anchor fails the job. External links are checked with `pnpm check:links:external`, which only warns on pull requests. Install the link checker locally with `brew install lychee` (or `cargo install lychee`).
+
+Hosts that block or rate-limit CI runners, and GitHub-relative links such as `../../issues`, are allowlisted in [`lychee.toml`](lychee.toml); add a comment explaining any new entry. Heading anchors must resolve on both GitHub and VitePress, so avoid apostrophes and other punctuation in headings that are linked to.
 
 ### End-to-end tests
 
@@ -429,7 +497,7 @@ pnpm --filter @meridian/web test:e2e:ui
 
 This suite is a blocking CI check. Tests that depend on live testnet RPC or other external services
 (such as the vault-list APY/TVL/route assertions) stub the API with `page.route()` to keep the
-suite deterministic — real testnet RPC is still exercised in the deposit/withdraw tx-build specs, which
+suite deterministic. Real testnet RPC is still exercised in the deposit/withdraw tx-build specs, which
 accept valid RPC failure states as expected outcomes. Before merging a PR, this job must pass (see #535).
 
 ---

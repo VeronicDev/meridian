@@ -2,7 +2,7 @@
 
 TypeScript SDK for building on Meridian: vault deposits and withdrawals, keeper transaction submission with retry and fee escalation, and the Blend adapter client. It runs on top of `@stellar/stellar-sdk`.
 
-The package is at `0.1.0`. It exports `SDK_VERSION`, `VaultBase`, the typed error classes, the retry policy and the instrumentation hooks documented below. The keeper and adapter modules are tracked in #803 to #807.
+The package is at `0.1.0`. It exports `SDK_VERSION`, `VaultBase`, `BlendAdapterClient`, the typed error classes, the retry policy and the instrumentation hooks documented below. The keeper modules are tracked in #803 to #807.
 
 ## Install
 
@@ -33,6 +33,33 @@ import { SDK_VERSION } from "@meridian/sdk";
 ```js
 const { SDK_VERSION } = require("@meridian/sdk");
 ```
+
+## Blend adapter
+
+`BlendAdapterClient` reads a configured Meridian Blend adapter and the pool it
+supplies to. It makes the same contract calls as the rate source and accrual
+keeper (`get_protocol`, `get_pool`, `total_assets`, `accrue`), and never signs
+or submits anything.
+
+```ts
+import { BlendAdapterClient } from "@meridian/sdk";
+
+const blend = new BlendAdapterClient({
+  adapterId: adapterContractId,
+  network, // { network, rpcUrl, passphrase }, as for VaultBase
+});
+
+const { poolId, protocol } = await blend.discover();
+const reserve = await blend.getReserve(usdcSac); // typed rates and totals
+const apyBps = await blend.getSupplyApy(usdcSac); // e.g. 512 for 5.12%
+const positions = await blend.getPositions(caller);
+const tx = await blend.buildAccrueTx(caller); // unsigned XDR
+```
+
+Amounts are in stroops and rates are decimals (`0.05` is 5%) unless the field
+name ends in `Bps`. An adapter that has not been initialized with a pool throws
+`UnsupportedError`; a pool response that doesn't match the expected shape throws
+`MalformedPoolResponseError`.
 
 ## Errors
 
@@ -91,6 +118,42 @@ on `retryable` errors; methods that build a transaction (`deposit`,
 `withdraw`, `setPaused`, `setAdapter`, `beginMigration`, `migrateAdapter`) only
 retry when you also set `retryTxBuilders: true`. The SDK never signs or submits
 anything. Use `withRetry(fn, policy)` to retry your own steps explicitly.
+
+## Keeper transaction submission
+
+`KeeperTransactionClient` is exported for keepers that need to build, sign,
+and submit Stellar transactions. Its transaction builder runs again on each
+retry, so it can fetch the latest account sequence and apply the escalated fee.
+An ambiguous send is tracked by hash and checked again rather than rebuilt.
+
+```ts
+import { Contract, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import { KeeperTransactionClient } from "@meridian/sdk";
+
+const signer = Keypair.fromSecret(secretKey);
+const client = new KeeperTransactionClient({
+  signer,
+  server,
+  rpcTimeoutMs: 12_000,
+  confirmationTimeoutMs: 20_000,
+  retryPolicy: { maxAttempts: 3, baseDelayMs: 1_000 },
+  feeEscalation: { baseFee: 10_000, maxFee: 1_000_000, multiplier: 2 },
+  deadlineAt: Date.now() + 50_000,
+});
+
+const result = await client.submit(async (fee) => {
+  const source = await server.getAccount(signer.publicKey());
+  return new TransactionBuilder(source, { fee: String(fee), networkPassphrase })
+    .addOperation(new Contract(contractId).call("accrue"))
+    .setTimeout(300)
+    .build();
+});
+```
+
+The result is a discriminated union: `landed` or `duplicate` includes the
+confirmed transaction hash and ledger; `retryable` and `terminal` include the
+failure and attempt count. The client caps every escalated fee at `maxFee` and
+stops retrying at `deadlineAt`.
 
 ## Instrumentation hooks
 
